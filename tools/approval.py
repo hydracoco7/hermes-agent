@@ -487,7 +487,27 @@ def _match_user_deny_rule(command: str) -> str | None:
              if isinstance(p, str) and p.strip()]
     if not globs:
         return None
-    for command_variant in _command_detection_variants(command):
+    # Test the RAW command in addition to the normalized detection variants.
+    #
+    # WHY: _normalize_command_for_detection() folds the resolved HERMES_HOME
+    # prefix to "~/.hermes/" so static patterns catch absolute paths. That fold
+    # is LOSSY — when a profile gateway runs with
+    # HERMES_HOME=~/.hermes/profiles/<name>, the path
+    #   /Users/x/.hermes/profiles/miso/
+    # normalizes to
+    #   ~/.hermes/
+    # which DELETES the "profiles/" segment. A deny rule keyed on that segment
+    # (e.g. '*.hermes/profiles/*') could then never match an absolute path:
+    # `grep -r SECRET /Users/x/.hermes/profiles/miso/` sailed straight through
+    # while `cat .../.env` was correctly blocked, because '.env' survives the
+    # fold and 'profiles/' does not.
+    #
+    # Checking the raw string too is strictly fail-SAFE for a blocklist: it can
+    # only ever add matches (more blocking), never remove one. The normalized
+    # variants are still checked first, so obfuscation defenses are unchanged.
+    candidates = [command]
+    candidates.extend(_command_detection_variants(command))
+    for command_variant in candidates:
         candidate = command_variant.lower().strip()
         for pattern in globs:
             if fnmatch.fnmatchcase(candidate, pattern.lower()):

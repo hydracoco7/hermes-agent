@@ -160,3 +160,54 @@ class TestDenyOrdering:
         assert "git push --force*" in msg
         assert "retry" in msg.lower()
         assert "rephrase" in msg.lower()
+
+
+class TestLossyNormalizationRegression:
+    """A deny rule must not be defeated by the lossy HERMES_HOME fold.
+
+    Regression for a real leak (2026-07-27): profile gateways run with
+    HERMES_HOME=<hermes>/profiles/<name>, and
+    _normalize_command_for_detection() folds that whole prefix to "~/.hermes/".
+    That DELETES the "profiles/" path segment, so a rule keyed on it could
+    never match an absolute path — `grep -r SECRET /…/.hermes/profiles/miso/`
+    ran unblocked while `cat …/.env` was correctly blocked (".env" survives
+    the fold, "profiles/" does not).
+
+    Fix: _match_user_deny_rule() tests the RAW command in addition to the
+    normalized variants. That is fail-safe for a blocklist — it can only add
+    matches, never remove one.
+    """
+
+    def test_rule_on_folded_path_segment_still_matches(
+            self, deny_config, clean_env, monkeypatch, tmp_path):
+        profile_home = tmp_path / ".hermes" / "profiles" / "miso"
+        profile_home.mkdir(parents=True)
+        monkeypatch.setenv("HERMES_HOME", str(profile_home))
+
+        deny_config(["*.hermes/profiles/*"])
+        cmd = f"grep -r SECRET {profile_home}/"
+
+        assert mod._match_user_deny_rule(cmd) == "*.hermes/profiles/*"
+
+    def test_absolute_path_leak_is_blocked_end_to_end(
+            self, deny_config, clean_env, monkeypatch, tmp_path):
+        profile_home = tmp_path / ".hermes" / "profiles" / "miso"
+        profile_home.mkdir(parents=True)
+        monkeypatch.setenv("HERMES_HOME", str(profile_home))
+
+        deny_config(["*.hermes/profiles/*"], mode="off")
+        result = mod.check_dangerous_command(
+            f"grep -r TELEGRAM_ALLOWED_USERS {profile_home}/", "local")
+
+        assert result["approved"] is False
+        assert result.get("user_deny") is True
+
+    def test_normalized_variants_still_checked(self, deny_config, clean_env):
+        """The raw-string addition must not displace normalized matching."""
+        deny_config(["*rm -rf*"])
+        # Obfuscated form only resolves via the deobfuscating variants.
+        assert mod._match_user_deny_rule("r''m -rf /tmp/x") is not None
+
+    def test_benign_command_still_unaffected(self, deny_config, clean_env):
+        deny_config(["*.hermes/profiles/*"])
+        assert mod._match_user_deny_rule("ls -la /tmp") is None
