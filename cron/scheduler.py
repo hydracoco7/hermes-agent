@@ -17,6 +17,7 @@ import logging
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -47,6 +48,74 @@ from hermes_time import now as _hermes_now
 logger = logging.getLogger(__name__)
 
 
+def _terminate_script_process_tree(proc: subprocess.Popen) -> None:
+    """Kill a timed-out cron script *and every process it spawned*.
+
+    ``_run_cron_script`` starts scripts with ``start_new_session=True`` on
+    POSIX, so the script and all of its descendants share a single process
+    group. Killing only ``proc`` reaps the immediate child while any
+    grandchildren keep running unsupervised — the real failure mode for
+    bulk-runner scripts that drive a worker via ``Popen`` and block on
+    ``wait()``. The runner dies at the timeout, the worker does not, and it
+    goes on mutating shared databases for minutes after the scheduler has
+    already reported the job as failed.
+
+    SIGTERM the group first so well-behaved scripts can flush and clean up,
+    then escalate to SIGKILL for anything still alive.
+    """
+    if sys.platform == "win32":
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        try:
+            proc.communicate(timeout=5)
+        except Exception:
+            pass
+        return
+
+    try:
+        pgid = os.getpgid(proc.pid)
+    except (ProcessLookupError, PermissionError, OSError):
+        pgid = None
+
+    def _signal_group(sig: int) -> bool:
+        if pgid is None:
+            return False
+        try:
+            os.killpg(pgid, sig)  # windows-footgun: ok — guarded by sys.platform check above
+            return True
+        except (ProcessLookupError, PermissionError, OSError):
+            return False
+
+    if not _signal_group(signal.SIGTERM):
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+
+    try:
+        proc.communicate(timeout=5)
+        # The direct child is gone; sweep the group in case a descendant
+        # detached from it and outlived its parent.
+        _signal_group(signal.SIGKILL)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    except Exception:
+        pass
+
+    if not _signal_group(signal.SIGKILL):
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    try:
+        proc.communicate(timeout=5)
+    except Exception:
+        pass
+
+
 def _summarize_cron_failure_for_delivery(job: dict, error: str | None) -> str:
     """Return a compact one-line failure message for chat delivery.
 
@@ -57,6 +126,26 @@ def _summarize_cron_failure_for_delivery(job: dict, error: str | None) -> str:
     job_name = job.get("name") or job.get("id") or "cron job"
     text = (error or "unknown error").strip()
     lower = text.lower()
+
+    # Script-mode (no_agent) jobs never call a model, so provider wording —
+    # rate limits, fallback chains, auth — cannot apply to them. Matching the
+    # provider branches below on substrings like "timed out" would relabel a
+    # plain script timeout as "provider timeout. Fallback chain was exhausted",
+    # sending the operator to debug an LLM chain that was never involved.
+    if job.get("no_agent"):
+        timeout_match = re.match(
+            r"Script timed out after (\d+)s", text, re.IGNORECASE
+        )
+        if timeout_match:
+            return (
+                f"⚠️ Cron '{job_name}' script timed out after "
+                f"{timeout_match.group(1)}s and was terminated. "
+                "Full details saved in cron output."
+            )
+        cleaned_script = re.sub(r"\s+", " ", text[:2000]).strip()
+        if len(cleaned_script) > 180:
+            cleaned_script = cleaned_script[:177].rstrip() + "..."
+        return f"⚠️ Cron '{job_name}' script failed: {cleaned_script}"
 
     # Provider/API failures are the common noisy path. Keep these short.
     if "429" in text or "rate limit" in lower or "usage limit" in lower:
@@ -2096,17 +2185,31 @@ def _run_job_script(script_path: str) -> tuple[bool, str]:
         from tools.environments.local import _sanitize_subprocess_env
 
         popen_kwargs = {"creationflags": windows_hide_flags()} if sys.platform == "win32" else {}
-        result = subprocess.run(
+        if sys.platform != "win32":
+            # Put the script in its own process group so a timeout can reap the
+            # whole tree, not just the immediate child. Without this a runner
+            # script that spawns a worker leaves that worker orphaned and still
+            # running after the scheduler has declared the job failed.
+            popen_kwargs["start_new_session"] = True
+
+        proc = subprocess.Popen(
             argv,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=script_timeout,
             cwd=str(path.parent),
             env=_sanitize_subprocess_env(os.environ.copy()),
             **popen_kwargs,
         )
-        stdout = (result.stdout or "").strip()
-        stderr = (result.stderr or "").strip()
+        try:
+            raw_stdout, raw_stderr = proc.communicate(timeout=script_timeout)
+        except subprocess.TimeoutExpired:
+            _terminate_script_process_tree(proc)
+            raise
+
+        stdout = (raw_stdout or "").strip()
+        stderr = (raw_stderr or "").strip()
+        returncode = proc.returncode
 
         # Redact secrets from both stdout and stderr before any return path.
         try:
@@ -2118,8 +2221,8 @@ def _run_job_script(script_path: str) -> tuple[bool, str]:
             stdout = "[REDACTED - redaction failed]"
             stderr = "[REDACTED - redaction failed]"
 
-        if result.returncode != 0:
-            parts = [f"Script exited with code {result.returncode}"]
+        if returncode != 0:
+            parts = [f"Script exited with code {returncode}"]
             if stderr:
                 parts.append(f"stderr:\n{stderr}")
             if stdout:
