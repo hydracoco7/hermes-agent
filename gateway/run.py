@@ -9995,6 +9995,29 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 if qcmd.get("type") == "exec":
                     exec_cmd = qcmd.get("command", "")
                     if exec_cmd:
+                        # Forward user args to the exec'd command, mirroring the
+                        # "alias" branch below (which has always forwarded them).
+                        # Without this, `/sheets l7 --backfill 2026-07-01` ran the
+                        # bare command with argv[1:] == [] and the script fell back
+                        # to its usage text — the args were silently DROPPED, not
+                        # rejected. Every token is shlex.quote'd because exec_cmd
+                        # goes to create_subprocess_shell: unquoted user text would
+                        # be a shell-injection vector (`/sheets ; rm -rf ~`).
+                        try:
+                            _qc_args = event.get_command_args().strip()
+                        except Exception:
+                            _qc_args = ""
+                        if _qc_args:
+                            try:
+                                _qc_tokens = shlex.split(_qc_args)
+                            except ValueError:
+                                # Unbalanced quotes — treat the whole string as one
+                                # literal argument rather than failing the command.
+                                _qc_tokens = [_qc_args]
+                            if _qc_tokens:
+                                exec_cmd = exec_cmd + " " + " ".join(
+                                    shlex.quote(_t) for _t in _qc_tokens
+                                )
                         try:
                             # Sanitize env to prevent credential leakage —
                             # quick commands run in the gateway process which

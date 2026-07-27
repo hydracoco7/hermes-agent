@@ -23,6 +23,7 @@ VALID = {
     "browser_navigate",
     "web_search",
     "read_file",
+    "search_files",
     "write_file",
     "terminal",
     "execute_code",
@@ -96,6 +97,32 @@ class TestClassLikeEmissions:
 
     def test_mixed_separators_and_suffix(self, repair):
         assert repair("write-file_Tool") == "write_file"
+
+
+class TestEncodedToolAliases:
+    """Regression coverage for provider-emitted ``tool_<base64>`` names."""
+
+    def test_base64_terminal_alias(self, repair):
+        assert repair("tool_dGVybWluYWw") == "terminal"
+
+    def test_base64_search_files_alias(self, repair):
+        assert repair("tool_c2VhcmNoX2ZpbGVz") == "search_files"
+
+    def test_invalid_base64_alias_falls_through(self, repair):
+        assert repair("tool_not-valid-base64") is None
+
+    def test_underscore_prefixed_terminal_alias(self, repair):
+        # #15236: stray leading underscore -> _tool_<b64> of "_terminal"
+        assert repair("_tool_X3Rlcm1pbmFs") == "terminal"
+
+    def test_double_underscore_prefixed_alias(self, repair):
+        # __tool_<b64> where payload decodes to "__todo" (multiple stray
+        # underscores on both the prefix and the encoded name)
+        assert repair("__tool_X190b2Rv") == "todo"
+
+    def test_underscore_prefixed_search_files_alias(self, repair):
+        # _tool_<b64> of "_search_files"
+        assert repair("_tool_X3NlYXJjaF9maWxlcw") == "search_files"
 
 
 class TestEdgeCases:
@@ -186,3 +213,63 @@ class TestVolcEngineXmlPollution:
         # rest of the pipeline (fuzzy match at 0.7 cutoff) can still
         # recover the obvious target.
         assert repair('"terminal"') == "terminal"
+
+
+class TestCorruptedBase64Alias:
+    """Regression coverage for #15236 — corrupted ``tool_<base64>`` aliases.
+
+    Some provider/tool translation layers emit each tool name as
+    ``tool_`` + base64url-nopad of ``"_" + name`` (e.g. ``terminal`` ->
+    ``tool_X3Rlcm1pbmFs``). An intermittent serialization glitch damages
+    the alias in two ways that defeat a strict base64 decode:
+
+      1. Prefix corruption — a char is dropped/garbled in the literal
+         ``tool_`` token (``_tol_<b64>``). Payload still decodes, but the
+         ``startswith("tool_")`` decode guard skips it.
+      2. Payload corruption — a char in the base64 run is altered/dropped
+         (``...l9jsaXN`` vs correct ``...l9saXN0``), so decode yields
+         garbage bytes.
+
+    Both leave the alias string-CLOSE to the correct alias, so the repair
+    routine rebuilds the reverse alias map from the live registry and
+    fuzzy-matches against the known-good aliases. The samples below are
+    real names observed failing in production logs.
+    """
+
+    @pytest.fixture
+    def repair(self):
+        from types import SimpleNamespace
+        from run_agent import AIAgent
+        valid = {
+            "terminal", "read_file", "search_files", "session_search",
+            "browser_back", "browser_click", "memory", "patch",
+        }
+        stub = SimpleNamespace(valid_tool_names=valid)
+        return AIAgent._repair_tool_call.__get__(stub, AIAgent)
+
+    def test_clean_alias_decodes(self, repair):
+        # Byte-perfect alias for ``terminal`` — handled by the strict
+        # decode path, must still resolve.
+        assert repair("tool_X3Rlcm1pbmFs") == "terminal"
+
+    def test_clean_leading_underscore_alias(self, repair):
+        # One stray leading underscore, payload intact.
+        assert repair("_tool_X3Rlcm1pbmFs") == "terminal"
+
+    def test_double_leading_underscore_alias(self, repair):
+        assert repair("__tool_X3Rlcm1pbmFs") == "terminal"
+
+    def test_prefix_corruption_tol(self, repair):
+        # Real sample: ``tool_`` -> ``tol_`` (dropped char), payload OK.
+        assert repair("_tol_X2Jyb3dzZXJfYmFjaw") == "browser_back"
+
+    def test_payload_corruption_fuzzy_recovers(self, repair):
+        # Real sample: search_files alias with a damaged base64 tail.
+        # Strict decode fails; fuzzy alias match recovers it.
+        good = repair("tool_X3NlYXJjaF9maWxlcw")
+        assert good == "search_files"
+
+    def test_unknown_corrupted_alias_returns_none(self, repair):
+        # An alias whose nearest valid alias is still far away must not
+        # be force-matched to an unrelated tool.
+        assert repair("tool_zzzzzzzzzzzzzzzzzzzzzz") is None

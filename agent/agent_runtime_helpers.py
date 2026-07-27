@@ -2319,7 +2319,9 @@ def repair_tool_call(agent, tool_name: str) -> str | None:
        Claude-style models sometimes tack on (TodoTool_tool ->
        TodoTool -> Todo -> todo). Applied twice so double-tacked
        suffixes like ``TodoTool_tool`` reduce all the way.
-    5. Fuzzy match (difflib, cutoff=0.7).
+    5. Decode ``tool_<base64>`` aliases emitted by some provider/tool
+       translation layers.
+    6. Fuzzy match (difflib, cutoff=0.7).
 
     See #14784 for the original reports (TodoTool_tool, Patch_tool,
     BrowserClick_tool were all returning "Unknown tool" before).
@@ -2353,6 +2355,30 @@ def repair_tool_call(agent, tool_name: str) -> str | None:
     if not tool_name:
         return None
 
+    decoded_tool_name: str | None = None
+    if isinstance(tool_name, str):
+        # Some provider/tool translation layers emit ``tool_<base64>`` aliases.
+        # An intermittent serialization glitch (#15236) prepends one or two
+        # stray underscores -> ``_tool_<b64>`` / ``__tool_<b64>``; strip any
+        # leading underscores before matching the prefix so those still decode.
+        prefix_candidate = tool_name.lstrip("_")
+        if prefix_candidate.startswith("tool_"):
+            encoded_name = prefix_candidate[5:]
+            if encoded_name:
+                try:
+                    import base64
+                    padded = encoded_name + ("=" * (-len(encoded_name) % 4))
+                    decoded_tool_name = base64.urlsafe_b64decode(padded).decode("utf-8")
+                except Exception:
+                    decoded_tool_name = None
+                if decoded_tool_name:
+                    # The encoded payload itself often carries a leading
+                    # underscore (``_terminal``) while the valid registry uses
+                    # the bare name (``terminal``). Accept either.
+                    for cand in (decoded_tool_name, decoded_tool_name.lstrip("_")):
+                        if cand in agent.valid_tool_names:
+                            return cand
+
     def _norm(s: str) -> str:
         return s.lower().replace("-", "_").replace(" ", "_")
 
@@ -2376,6 +2402,14 @@ def repair_tool_call(agent, tool_name: str) -> str | None:
 
     # Build the full candidate set for class-like emissions.
     cands: set[str] = {tool_name, lowered, normalized, _camel_snake(tool_name)}
+    if decoded_tool_name:
+        for dv in {decoded_tool_name, decoded_tool_name.lstrip("_")}:
+            cands.update({
+                dv,
+                dv.lower(),
+                _norm(dv),
+                _camel_snake(dv),
+            })
     # Strip trailing tool-suffix up to twice — TodoTool_tool needs it.
     for _ in range(2):
         extra: set[str] = set()
@@ -2390,6 +2424,40 @@ def repair_tool_call(agent, tool_name: str) -> str | None:
     for c in cands:
         if c and c in agent.valid_tool_names:
             return c
+
+    # Corruption-tolerant ``tool_<base64>`` alias recovery (#15236).
+    #
+    # The clean-decode path above only succeeds when the base64 payload is
+    # byte-perfect. In practice the serialization glitch damages the alias in
+    # two ways that defeat a strict decode:
+    #   1. Prefix corruption — a char is dropped/garbled in the literal
+    #      ``tool_`` token itself (``_tol_<b64>``). The payload still decodes,
+    #      but the ``startswith("tool_")`` guard skips it.
+    #   2. Payload corruption — a char in the base64 run is altered/dropped
+    #      (``...l9jsaXN`` instead of ``...l9saXN0``), so decode yields garbage.
+    # Both leave the alias string-CLOSE to the correct alias, so we rebuild the
+    # reverse map (canonical name -> its ``tool_<b64>`` alias) from the live
+    # registry and fuzzy-match the raw emitted name against the known-good
+    # aliases. This recovers the call without a provider 400 / "tool does not
+    # exist" abort. See tests/run_agent/test_repair_tool_call_name.py.
+    if "tool_" in (tool_name or "") or (tool_name or "").lstrip("_")[:4] in ("tol_", "tool", "ool_"):
+        try:
+            import base64 as _b64
+            alias_to_name: dict[str, str] = {}
+            for _name in agent.valid_tool_names:
+                # Encoder prepends a leading underscore before base64url-nopad.
+                for _payload in (("_" + _name), _name):
+                    _alias = "tool_" + _b64.urlsafe_b64encode(
+                        _payload.encode("utf-8")
+                    ).decode("ascii").rstrip("=")
+                    alias_to_name.setdefault(_alias, _name)
+            alias_hit = get_close_matches(
+                tool_name, list(alias_to_name), n=1, cutoff=0.6
+            )
+            if alias_hit:
+                return alias_to_name[alias_hit[0]]
+        except Exception:
+            pass
 
     # Fuzzy match as last resort.
     matches = get_close_matches(lowered, agent.valid_tool_names, n=1, cutoff=0.7)
