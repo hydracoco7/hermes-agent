@@ -883,6 +883,20 @@ class GatewayBusySessionMixin:
         except Exception as e:
             logger.debug("Failed to send busy-ack: %s", e)
 
+    async def _dispatch_active_busy_plugin_command(self, event: MessageEvent, session_key: str) -> bool:
+        """Consume a registered plugin command before the adapter can queue, steer, or interrupt it."""
+        command = event.get_command()
+        if not command:
+            return False
+        handled, result = await self._hm_dispatch_busy_plugin_command(
+            event, event.source, session_key, command
+        )
+        if not handled:
+            return False
+        if result is not None:
+            await self._send_command_ack(event.source, result, "busy plugin command")
+        return True
+
     async def _handle_active_session_busy_message(self, event: MessageEvent, session_key: str) -> bool:
         # Gateway wakes have no external user identity. Admit them before auth/drain/approval
         # handling, without merging their text into an already queued human message.
@@ -913,6 +927,8 @@ class GatewayBusySessionMixin:
         effective_mode = self._effective_busy_input_mode(event.source)
         if self._draining:  # gateway restarting/stopping
             await self._send_busy_drain_notice(event, session_key, effective_mode)
+            return True
+        if await self._dispatch_active_busy_plugin_command(event, session_key):
             return True
         if await self._route_plaintext_approval_while_busy(event, session_key):
             return True

@@ -257,8 +257,43 @@ class GatewayInboundHooksMixin:
                 logger.warning("Plugin command dispatch failed: %s", e, exc_info=True)
         return False, None, command
 
+    async def _hm_dispatch_busy_plugin_command(
+        self, event: MessageEvent, source: SessionSource, session_key: str, command: str
+    ) -> tuple[bool, Optional[str]]:
+        """Dispatch a registered plugin command on the busy fast-path; unknown names fall through."""
+        normalized = command.replace("_", "-")
+        try:
+            from hermes_cli.plugins import get_plugin_commands
+            plugin_entry = get_plugin_commands().get(normalized)
+            plugin_handler = plugin_entry.get("handler") if plugin_entry else None
+        except Exception:
+            logger.warning("Busy plugin command resolution failed: /%s", normalized, exc_info=True)
+            return True, None
+        if plugin_handler is None:
+            return False, None
+        if self._draining:
+            return True, t(
+                "gateway.busy.drain_rejected_new_work",
+                action=self._status_action_gerund(),
+            )
+        denied = self._check_slash_access(source, normalized)
+        if denied is not None:
+            return True, denied
+        try:
+            if plugin_entry.get("busy_policy", "reject") != "dispatch":
+                return True, t("gateway.busy.slash_rejected", command=normalized)
+            session_entry = self.session_store.lookup_by_session_key(session_key)
+            result = await self._hm_run_plugin_handler(
+                plugin_handler, event, source, session_entry=session_entry, session_key=session_key
+            )
+            return True, result
+        except Exception:
+            logger.warning("Busy plugin command dispatch failed: /%s", normalized, exc_info=True)
+            return True, None
+
     async def _hm_run_plugin_handler(
-        self, plugin_handler, event: MessageEvent, source: SessionSource, session_entry=None, args=None
+        self, plugin_handler, event: MessageEvent, source: SessionSource, session_entry=None, args=None,
+        session_key=None,
     ) -> Optional[str]:
         """Run a resolved plugin command handler for *source* → its reply text or None; raises what
         the handler raises (``gateway/session_commands.py`` resolves the exact registered name).
@@ -268,12 +303,12 @@ class GatewayInboundHooksMixin:
         # sits before it, so a handler reading get_session_env() would see an empty or a
         # foreign (cron agent's os.environ) session (#108698). A local session's command
         # passes its live *session_entry* (key and id, as its turns bind them); a messaging
-        # message has none yet, so session_key is derived from source. Sync handlers run on the
-        # gateway pool (contextvars carried), never the loop thread: blocking I/O there starves
-        # the liveness watchdog and the process exits 75 mid-handler (#105279).
+        # message has none yet, so its admitted key is supplied by the busy path or derived from
+        # source on the idle path. Sync handlers run on the gateway pool (contextvars carried),
+        # never the loop thread: blocking I/O there starves the liveness watchdog and the process exits 75.
         _plugin_context = build_session_context(source, self.config, session_entry)
         if session_entry is None:
-            _plugin_context.session_key = self._session_key_for_source(source)
+            _plugin_context.session_key = session_key or self._session_key_for_source(source)
         user_args = event.get_command_args().strip() if args is None else args
         with self._session_env_scope(_plugin_context):
             if asyncio.iscoroutinefunction(plugin_handler):

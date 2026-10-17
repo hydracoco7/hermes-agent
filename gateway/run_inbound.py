@@ -599,6 +599,13 @@ class GatewayInboundMixin(GatewayInboundHooksMixin, GatewayPluginInjectionMixin)
             # interrupt_then_dispatch / reject). Unrecognized commands and plain text fall through.
             return True, await self._dispatch_busy_slash_command(event, _cmd_def_inner, _quick_key, source)
 
+        if _evt_cmd:
+            plugin_found, plugin_result = await self._hm_dispatch_busy_plugin_command(
+                event, source, _quick_key, _evt_cmd
+            )
+            if plugin_found:
+                return True, plugin_result
+
         # Telegram photo bursts arrive as near-simultaneous updates — never interrupt for a
         # photo-only follow-up; adapter-level batching absorbs them.
         if event.message_type == MessageType.PHOTO:
